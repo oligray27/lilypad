@@ -19,7 +19,7 @@ const VIEW_SIZE = {
   mainView: { width: 550, height: 444 },
   // Wide enough for the settings checkboxes in two columns. Keep in step with lib.rs's
   // CONFIGURE_WIDTH and DEFAULT_HEIGHT.
-  mappingsView: { width: 880, height: 740 },
+  mappingsView: { width: 880, height: 780 },
   sessionView: { width: 440, height: 165 },
   pendingView: { width: 550, height: 480 },
   phonesView: { width: 550, height: 540 },
@@ -1007,6 +1007,8 @@ async function loadMappingsView() {
     if (shareNowEl) shareNowEl.checked = !!mc.share_now_playing;
     const remoteControlEl = $('remoteControl');
     if (remoteControlEl) remoteControlEl.checked = !!mc.remote_control;
+    const localAchEl = $('localSteamAchievements');
+    if (localAchEl) localAchEl.checked = !!mc.local_steam_achievements;
     const deviceNameEl = $('deviceName');
     if (deviceNameEl) deviceNameEl.value = mc.device_name || '';
     const detectUnmappedEl = $('detectUnmappedGames');
@@ -1102,6 +1104,8 @@ async function loadMappingsView() {
     }
     const remoteControlEl = $('remoteControl');
     if (remoteControlEl) remoteControlEl.checked = !!mapConfigAfter.remote_control;
+    const localAchEl = $('localSteamAchievements');
+    if (localAchEl) localAchEl.checked = !!mapConfigAfter.local_steam_achievements;
     const deviceNameEl = $('deviceName');
     if (deviceNameEl) deviceNameEl.value = mapConfigAfter.device_name || '';
     const detectUnmappedEl = $('detectUnmappedGames');
@@ -1661,6 +1665,7 @@ app.innerHTML = `
         <label class="mappings-auto-submit-label"><input type="checkbox" id="detectUnmappedGames" /> Detect games not in your FrogLog library</label>
         <label class="mappings-auto-submit-label"><input type="checkbox" id="checkForUpdates" /> Check for LilyPad updates automatically</label>
         <label class="mappings-auto-submit-label"><input type="checkbox" id="remoteControl" /> Enable remote control from FrogLog</label>
+        <label class="mappings-auto-submit-label"><input type="checkbox" id="localSteamAchievements" /> Attempt to sync trophies from outside of Steam</label>
         <!-- Shown in FrogLog's Quick Session bar ("Tracked by LilyPad on ..."). Per install, not
              per account. Blank: the bar just says "Tracked by LilyPad". -->
         <label class="mappings-auto-submit-label mappings-device-name">Device name <input type="text" id="deviceName" maxlength="40" /></label>
@@ -1827,6 +1832,14 @@ function saveRemoteControl(e) {
     e.target.checked = !enabled;
   });
 }
+// "Attempt to sync trophies from outside of Steam" (lilypad_core::steam_stats). Reverted if it couldn't be saved.
+function saveLocalAchievements(e) {
+  const enabled = !!e.target.checked;
+  invoke('save_local_achievements', { enabled }).catch((err) => {
+    console.error('[LilyPad] save_local_achievements error:', err);
+    e.target.checked = !enabled;
+  });
+}
 function saveUnmappedDetection() {
   const enabled = !!$('detectUnmappedGames').checked;
   invoke('save_unmapped_detection', { disabled: !enabled }).catch((err) => {
@@ -1838,6 +1851,7 @@ $('mappingsAutoSubmitLive').addEventListener('change', saveAutoSubmit);
 $('mappingsAutoSubmitSession').addEventListener('change', saveAutoSubmit);
 $('shareNowPlaying').addEventListener('change', saveShareNowPlaying);
 $('remoteControl').addEventListener('change', saveRemoteControl);
+$('localSteamAchievements').addEventListener('change', saveLocalAchievements);
 // Saved when the field is left or Enter is pressed ('change'), not on every keystroke.
 $('deviceName').addEventListener('change', (e) => {
   invoke('save_device_name', { name: e.target.value }).catch((err) => {

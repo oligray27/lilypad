@@ -42,7 +42,7 @@ const TRAY_ICON_PAUSED: tauri::image::Image<'_> = tauri::include_image!("icons/i
 
 // Configure's size; keep in step with main.js's VIEW_SIZE.mappingsView. Wider than the other
 // views so its settings checkboxes fit in two columns.
-const DEFAULT_HEIGHT: f64 = 740.0;
+const DEFAULT_HEIGHT: f64 = 780.0;
 const CONFIGURE_WIDTH: f64 = 880.0;
 const MAIN_ABOUT_HEIGHT: f64 = 335.0;
 const WINDOW_WIDTH: f64 = 642.0;
@@ -2278,6 +2278,35 @@ fn watch_for_updates(app: tauri::AppHandle) {
     });
 }
 
+/// Uploads achievement unlocks for games added to Steam without a licence
+/// (`lilypad_core::steam_stats`), at start-up and every 10 minutes, while the setting is on.
+fn sync_local_achievements(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        run_local_achievements_sync(&app);
+        std::thread::sleep(Duration::from_secs(600));
+    });
+}
+
+/// One pass of `sync_local_achievements`. Only changed stats files are sent.
+fn run_local_achievements_sync(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if !state.process_map_arc.read().unwrap().local_steam_achievements {
+        return;
+    }
+    let auth = state.auth.read().unwrap().clone();
+    if auth.token.is_none() {
+        return;
+    }
+    if let (Some(root), Some(client)) = (steam::find_steam_root(), api_client(&auth)) {
+        let state_path = lilypad_core::config::app_data_dir()
+            .join(format!("local-achievements-{}.json", lilypad_core::config::user_key(&auth)));
+        let sent = lilypad_core::steam_stats::sync(&client, &root, &state_path);
+        if sent > 0 {
+            log::info!("[LilyPad] uploaded local achievements for {sent} game(s)");
+        }
+    }
+}
+
 fn update_json(update: &lilypad_core::updates::UpdateInfo) -> serde_json::Value {
     serde_json::json!({ "version": update.version, "url": update.download_url() })
 }
@@ -3099,6 +3128,20 @@ fn save_unmapped_detection(state: tauri::State<AppState>, disabled: bool) -> Res
     Ok(())
 }
 
+/// "Attempt to sync trophies from outside of Steam" (see lilypad_core::steam_stats). Turning it on syncs straight away.
+#[tauri::command]
+fn save_local_achievements(app: tauri::AppHandle, state: tauri::State<AppState>, enabled: bool) -> Result<(), String> {
+    let mut map = state.process_map_arc.read().unwrap().clone();
+    map.local_steam_achievements = enabled;
+    map.save_to(&process_map_path_for_auth(&state.auth.read().unwrap()))
+        .map_err(|e| e.to_string())?;
+    *state.process_map_arc.write().unwrap() = map;
+    if enabled {
+        std::thread::spawn(move || run_local_achievements_sync(&app));
+    }
+    Ok(())
+}
+
 /// "Enable remote control from FrogLog" (see lilypad_core::remote): pause/resume from the site.
 #[tauri::command]
 fn save_remote_control(state: tauri::State<AppState>, enabled: bool) -> Result<(), String> {
@@ -3463,6 +3506,7 @@ pub fn run() {
             save_auto_submit,
             save_now_playing_share,
             save_remote_control,
+            save_local_achievements,
             lan_get_state,
             lan_set_enabled,
             lan_set_ask_before_launch,
@@ -3652,6 +3696,7 @@ pub fn run() {
                 .build(app)?;
             tick_session_length(handle.clone());
             watch_for_updates(handle.clone());
+            sync_local_achievements(handle.clone());
             // Pause/Resume from FrogLog, when "Enable remote control from FrogLog" is on (idles
             // otherwise). Windows runs one LilyPad per session (the single-instance mutex above).
             lilypad_core::remote::start(Arc::new(TauriRemote { app: handle.clone() }));

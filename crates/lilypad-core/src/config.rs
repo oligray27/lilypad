@@ -86,6 +86,11 @@ pub struct ProcessMapConfig {
     /// default; per account, like the other settings here.
     #[serde(default)]
     pub remote_control: bool,
+    /// "Attempt to sync trophies from outside of Steam": today, uploads unlocks from Steam's local
+    /// stats cache for games added without a licence (see `steam_stats`); meant to cover other
+    /// such sources later. Off by default; Windows app only.
+    #[serde(default)]
+    pub local_steam_achievements: bool,
     /// "Device name": what the site's Quick Session bar calls this computer ("via ..."). `None`
     /// for none. Per account, so people sharing a LilyPad install each name it their own way.
     #[serde(default, skip_serializing_if = "Option::is_none")]

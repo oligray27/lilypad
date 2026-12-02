@@ -15,5 +15,6 @@ pub mod session_persistence;
 pub mod session_ledger;
 pub mod session_store;
 pub mod steam;
+pub mod steam_stats;
 pub mod submission;
 pub mod updates;

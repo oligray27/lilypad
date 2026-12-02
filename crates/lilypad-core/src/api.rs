@@ -792,6 +792,29 @@ impl FroglogClient {
         res.json().map_err(|e: reqwest::Error| e.to_string())
     }
 
+    /// One game's achievement unlocks from Steam's local stats cache (`steam_stats`). Errors start
+    /// with the HTTP status, so the caller can tell a 409 (wrong or no Steam account) apart.
+    pub fn upload_local_achievements(
+        &self,
+        account_id: &str,
+        appid: u32,
+        unlocks: &std::collections::BTreeMap<String, i64>,
+    ) -> Result<(), String> {
+        let body = serde_json::json!({ "account_id": account_id, "appid": appid, "unlocks": unlocks });
+        let res = self
+            .client
+            .post(self.url("/users/me/local-achievements"))
+            .headers(self.headers())
+            .json(&body)
+            .send()
+            .map_err(|e: reqwest::Error| e.to_string())?;
+        let status = res.status();
+        if !status.is_success() {
+            return Err(http_error(status, res.json().ok()));
+        }
+        Ok(())
+    }
+
     pub fn set_now_playing(
         &self,
         game_id: i32,
