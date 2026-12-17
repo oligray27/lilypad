@@ -411,6 +411,18 @@ impl SessionLedger {
         ended_at: u64,
         recovered: bool,
     ) -> LedgerResult<Option<f64>> {
+        self.complete_unmapped_as(id, ended_at, recovered, None)
+    }
+
+    /// `complete_unmapped`, crediting the session to `executable` when it ended as a different
+    /// exe from the one it started as (a launcher handing off to the game).
+    pub fn complete_unmapped_as(
+        &mut self,
+        id: &str,
+        ended_at: u64,
+        recovered: bool,
+        executable: Option<&str>,
+    ) -> LedgerResult<Option<f64>> {
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let json: Option<String> = tx.query_row(
             "SELECT record FROM sessions WHERE id=?1 AND state='active'",
@@ -418,6 +430,10 @@ impl SessionLedger {
         ).optional()?;
         let Some(json) = json else { return Ok(None) };
         let mut record: SessionRecord = serde_json::from_str(&json)?;
+        if let Some(executable) = executable.filter(|e| !e.eq_ignore_ascii_case(&record.process.executable)) {
+            record.process.executable = executable.to_string();
+            record.process.canonical_path = None;
+        }
         let SessionTarget::Unmapped { appid, title, replay_of } = &record.target else {
             return Err("Cannot transfer a mapped session to New Games".into());
         };
@@ -1209,6 +1225,19 @@ mod tests {
         assert_eq!(ledger.get(&record.id).unwrap().unwrap().state, SubmissionState::Dismissed);
         let other = AccountIdentity { server: owner.unwrap().server.clone(), account_id: "other".into() };
         assert!(ledger.new_games(Some(&other)).unwrap().is_empty());
+    }
+
+    /// Started as Launcher.exe, handed off to the game: the New Game must map the game.
+    #[test]
+    fn an_unmapped_session_is_credited_to_the_exe_it_handed_off_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = session();
+        record.process.executable = "Launcher.exe".into();
+        let owner = record.account.clone();
+        let mut ledger = SessionLedger::open(&dir.path().join("l.sqlite")).unwrap();
+        ledger.insert(&record, SubmissionState::Active).unwrap();
+        ledger.complete_unmapped_as(&record.id, 3700, false, Some("Borderlands2.exe")).unwrap();
+        assert_eq!(ledger.new_games(owner.as_ref()).unwrap()[0].exe_name, "Borderlands2.exe");
     }
 
     #[test]

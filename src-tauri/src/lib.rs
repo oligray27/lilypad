@@ -2751,12 +2751,12 @@ fn begin_unmapped_session(app: &tauri::AppHandle, start: &monitor::UnmappedSessi
 }
 
 /// Settles the durable record for an unmapped session that ended normally. Its hours go into the
-/// new-games queue by the usual route, so the record has done its job.
-fn finish_unmapped_session(app: &tauri::AppHandle, appid: &str) -> Option<f64> {
+/// new-games queue by the usual route, credited to `exe_name`, the exe the session ended as.
+fn finish_unmapped_session(app: &tauri::AppHandle, appid: &str, exe_name: &str) -> Option<f64> {
     let state = app.state::<AppState>();
     let id = state.active_unmapped_ledger_ids.write().unwrap().remove(appid)?;
     state.with_ledger("completing an unmapped session", |l| {
-        l.complete_unmapped(&id, ledger_session::now_secs(), false)
+        l.complete_unmapped_as(&id, ledger_session::now_secs(), false, Some(exe_name))
     }).flatten()
 }
 /// Records that the user chose not to add a new game. Distinct from resolving it: the row is
@@ -3762,6 +3762,7 @@ pub fn run() {
             recover_interrupted_sessions(&app_handle);
 
             let handle_dead_mapping = app_handle.clone();
+            let handle_handoff = app_handle.clone();
             run_poll_loop(
                 config,
                 current_session,
@@ -3901,10 +3902,10 @@ pub fn run() {
                 },
                 {
                     let handle = app_handle_for_unmapped;
-                    move |title: String, appid: String, _exe_name: String, duration_secs: f64, replay_of: Option<lilypad_core::library_match::ResolvedLibraryGame>| {
+                    move |title: String, appid: String, exe_name: String, duration_secs: f64, replay_of: Option<lilypad_core::library_match::ResolvedLibraryGame>| {
                         // The recorded owner and target are authoritative, even after logout.
                         // A failed transaction leaves the source available for startup recovery.
-                        let Some(total) = finish_unmapped_session(&handle, &appid) else { return; };
+                        let Some(total) = finish_unmapped_session(&handle, &appid, &exe_name) else { return; };
                         log::info!("[LilyPad] new game {title} (appid {appid}); {total}h awaiting resolution");
                         let time_str = duration::format_session_duration(duration_secs);
                         let body = if replay_of.is_some() {
@@ -3986,6 +3987,21 @@ pub fn run() {
                     let handle = handle_dead_mapping;
                     move |mapping: ProcessMapping| {
                         unlink_dead_mapping(&handle, &mapping.process, &mapping.r#type, mapping.froglog_id);
+                    }
+                },
+                {
+                    let handle = handle_handoff;
+                    move |mapping: ProcessMapping, exe_path: std::path::PathBuf| {
+                        let state = handle.state::<AppState>();
+                        let auth = state.auth.read().unwrap().clone();
+                        match config::repoint_mapping(&state.process_map_arc, &auth, &mapping, &exe_path) {
+                            Ok(true) => log::info!(
+                                "[LilyPad] mapping {} -> {} #{} moved to {}, the game its launcher hands off to",
+                                mapping.process, mapping.r#type, mapping.froglog_id, exe_path.display()
+                            ),
+                            Ok(false) => {}
+                            Err(e) => log::warn!("[LilyPad] could not save the repointed mapping: {e}"),
+                        }
                     }
                 },
             );

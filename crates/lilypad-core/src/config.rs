@@ -286,6 +286,38 @@ impl ProcessMapConfig {
         true
     }
 
+    /// Moves a mapping from a launcher onto the game exe it handed off to, so the game is matched
+    /// directly (also when launched without the launcher) and the launcher falls under
+    /// `has_mapping_under`. Returns whether anything changed.
+    pub fn repoint_mapping(&mut self, mapping: &ProcessMapping, exe_path: &std::path::Path) -> bool {
+        let Some(new_name) = exe_path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if is_shared_game_host(exe_path) || new_name.eq_ignore_ascii_case(&mapping.process) {
+            return false;
+        }
+        let same_game = |m: &ProcessMapping| {
+            m.froglog_id == mapping.froglog_id && m.r#type.eq_ignore_ascii_case(&mapping.r#type)
+        };
+        let Some(index) = self
+            .mappings
+            .iter()
+            .position(|m| same_game(m) && m.process.eq_ignore_ascii_case(&mapping.process))
+        else {
+            return false;
+        };
+        let path = exe_path.to_string_lossy().into_owned();
+        if self.mappings.iter().any(|m| same_game(m) && m.process.eq_ignore_ascii_case(new_name)) {
+            // The game exe is already mapped to this entry; the launcher mapping is redundant.
+            self.mappings.remove(index);
+        } else {
+            let entry = &mut self.mappings[index];
+            entry.process = new_name.to_string();
+            entry.exe_path = Some(path);
+        }
+        true
+    }
+
     /// The mapped process name that `comm` is the kernel-truncated form of, if exactly one
     /// mapping could be meant. Linux caps a process's reported name at 15 bytes, and Wine sets
     /// that name from the game's `.exe`, so `HotlineMiami.exe` is reported as `HotlineMiami.ex`
@@ -372,6 +404,23 @@ pub fn backfill_mapping_exe_path(
 ) -> Result<bool, String> {
     let mut map = process_map_arc.read().unwrap().clone();
     if !map.record_mapping_exe_path(&mapping.process, mapping.froglog_id, &mapping.r#type, exe_path) {
+        return Ok(false);
+    }
+    map.save_to(&process_map_path_for_auth(auth)).map_err(|e| e.to_string())?;
+    *process_map_arc.write().unwrap() = map;
+    Ok(true)
+}
+
+/// Repoints a launcher's mapping at the game exe it handed off to, and saves. See
+/// `ProcessMapConfig::repoint_mapping`.
+pub fn repoint_mapping(
+    process_map_arc: &std::sync::Arc<std::sync::RwLock<ProcessMapConfig>>,
+    auth: &AuthConfig,
+    mapping: &ProcessMapping,
+    exe_path: &std::path::Path,
+) -> Result<bool, String> {
+    let mut map = process_map_arc.read().unwrap().clone();
+    if !map.repoint_mapping(mapping, exe_path) {
         return Ok(false);
     }
     map.save_to(&process_map_path_for_auth(auth)).map_err(|e| e.to_string())?;
@@ -786,6 +835,28 @@ mod tests {
         assert!(cfg.record_mapping_exe_path("game.exe", 1, "session", &moved_to));
         assert_eq!(cfg.mappings[0].exe_path.as_deref(), Some(moved_to.to_string_lossy().as_ref()));
         assert!(!cfg.record_mapping_exe_path("game.exe", 1, "session", &moved_to), "no rewrite needed");
+    }
+
+    #[test]
+    fn a_launcher_mapping_moves_onto_the_game_it_hands_off_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("Binaries").join("Borderlands2.exe");
+        let launcher = mapping("Launcher.exe", "session", 7, None);
+        let mut cfg = ProcessMapConfig { mappings: vec![launcher.clone()], ..Default::default() };
+        assert!(cfg.repoint_mapping(&launcher, &game));
+        assert_eq!(cfg.mappings[0].process, "Borderlands2.exe");
+        assert_eq!(cfg.mappings[0].exe_path.as_deref(), Some(game.to_string_lossy().as_ref()));
+        assert!(cfg.has_mapping_under(dir.path()), "the launcher must now be ignored as part of a mapped install");
+        assert!(!cfg.repoint_mapping(&launcher, &game), "already moved");
+
+        // The game was already mapped to this entry too: the launcher mapping is just dropped.
+        let mut cfg = ProcessMapConfig {
+            mappings: vec![launcher.clone(), mapping("Borderlands2.exe", "session", 7, None)],
+            ..Default::default()
+        };
+        assert!(cfg.repoint_mapping(&launcher, &game));
+        assert_eq!(cfg.mappings.len(), 1);
+        assert_eq!(cfg.mappings[0].process, "Borderlands2.exe");
     }
 
     /// Mappings made before the field existed have no path and must keep working untouched.

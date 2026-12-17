@@ -383,10 +383,10 @@ impl SessionStore {
     }
 
     /// Credits a normally-ended unmapped session into New Games and settles its record in one
-    /// transaction. Returns the entry's new total hours.
-    pub fn complete_unmapped(&self, id: &str) -> Option<f64> {
+    /// transaction, credited to `executable` (the exe it ended as). Returns the entry's new total.
+    pub fn complete_unmapped(&self, id: &str, executable: &str) -> Option<f64> {
         self.with_ledger("completing an unmapped session", |l| {
-            l.complete_unmapped(id, now_secs(), false)
+            l.complete_unmapped_as(id, now_secs(), false, Some(executable))
         })
         .flatten()
     }

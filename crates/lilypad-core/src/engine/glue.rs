@@ -126,7 +126,7 @@ fn finish_unmapped(
     let store = state.store();
     let id = state.active_unmapped_ids.write().unwrap().remove(appid);
     let total = match id {
-        Some(id) => store.complete_unmapped(&id),
+        Some(id) => store.complete_unmapped(&id, exe_name),
         // No start record (it could not be stored): credit it now under whoever is logged in.
         None => state.account().and_then(|account| {
             store.record_new_game(&account, appid, title, exe_name, round_hours(duration_secs), replay_of)
@@ -155,6 +155,7 @@ pub fn start(state: &EngineState, tx: mpsc::Sender<MonitorEvent>) {
     let state_for_link = state.clone();
     let state_for_library_refresh = state.clone();
     let state_for_dead = state.clone();
+    let state_for_handoff = state.clone();
     run_poll_loop(
         state.process_map.clone(),
         state.current_session.clone(),
@@ -246,6 +247,17 @@ pub fn start(state: &EngineState, tx: mpsc::Sender<MonitorEvent>) {
                 &state_for_dead.process_map, &auth, &mapping.process, &mapping.r#type, mapping.froglog_id,
             ) {
                 log::warn!("[LilyPad] could not save the process map after removing a dead mapping: {e}");
+            }
+        },
+        move |mapping: ProcessMapping, exe_path: std::path::PathBuf| {
+            let auth = state_for_handoff.auth.read().unwrap().clone();
+            match config::repoint_mapping(&state_for_handoff.process_map, &auth, &mapping, &exe_path) {
+                Ok(true) => log::info!(
+                    "[LilyPad] mapping {} -> {} #{} moved to {}, the game its launcher hands off to",
+                    mapping.process, mapping.r#type, mapping.froglog_id, exe_path.display()
+                ),
+                Ok(false) => {}
+                Err(e) => log::warn!("[LilyPad] could not save the repointed mapping: {e}"),
             }
         },
     );

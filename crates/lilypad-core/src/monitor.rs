@@ -57,7 +57,10 @@ fn is_known_helper_process(exe_name: &str) -> bool {
         "ue5prereqsetup_x64.exe",
         "directx_setup.exe",
     ];
-    HELPER_EXE_NAMES.contains(&exe_name.to_lowercase().as_str())
+    // Steam's first-run redistributables ship with versioned names (vcredist_2005_x86.exe).
+    const HELPER_PREFIXES: &[&str] = &["vcredist", "vc_redist", "dotnetfx"];
+    let lower = exe_name.to_lowercase();
+    HELPER_EXE_NAMES.contains(&lower.as_str()) || HELPER_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
 /// An unmapped game's session, reported as it starts. Grouped into a struct rather than added as
@@ -108,10 +111,12 @@ fn run_unmapped_wait_thread(
         replay_of: replay_of.clone(),
     });
     std::thread::spawn(move || {
-        let exited_at = wait_for_exit_with_relaunch_grace(pid, &exe_name);
-        let duration_secs = exited_at.saturating_duration_since(started_at).as_secs_f64();
+        let outcome = wait_following_handoffs(pid, &exe_name);
+        let duration_secs = outcome.exited_at.saturating_duration_since(started_at).as_secs_f64();
         currently_tracking.write().unwrap().remove(&appid);
         last_ended_unmapped.write().unwrap().insert(appid.clone(), Instant::now());
+        // The game a launcher handed off to is what the eventual mapping should match.
+        let exe_name = outcome.handed_off_name().unwrap_or(exe_name);
         on_unmapped_session_ended(title, appid, exe_name, duration_secs, replay_of);
     });
 }
@@ -814,6 +819,32 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// The folder a launcher may hand off to a differently-named game exe within: the tracked exe's
+/// own directory, subfolders included. `None` when the tracked path is a runtime host rather than
+/// the game itself (Wine/Proton), or sits at a filesystem root.
+fn handoff_root<'a>(tracked_exe: &'a Path, process_name: &str) -> Option<&'a Path> {
+    let is_the_game = tracked_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(process_name));
+    if !is_the_game {
+        return None;
+    }
+    let root = tracked_exe.parent()?;
+    root.parent()?;
+    Some(root)
+}
+
+/// Whether `candidate_exe` may take over a session as the game a launcher handed off to.
+fn is_handoff_target(candidate_exe: &Path, root: &Path) -> bool {
+    let Some(name) = candidate_exe.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    !is_known_helper_process(name)
+        && !crate::config::is_shared_host_name(name)
+        && crate::steam::path_starts_with(candidate_exe, root)
+}
+
 /// How a process's exit was observed. Logged so that "LilyPad could not wait on this game" is a
 /// recorded fact with a cause, rather than something inferred from a generic early return.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -910,12 +941,37 @@ fn wait_for_process_exit(
     }
 }
 
-/// Blocks until the given PID *and any same-named successor process* have exited; returns the
-/// moment the last of them was seen exiting (so callers can exclude any trailing successor
-/// scan from the session's duration). Successor adoption is what keeps a UAC-elevation
-/// relaunch inside one session instead of splitting it in two (see the comment above
-/// `UAC_PROMPT_WAIT_CAP` for the full picture).
+/// How a tracked process, and any successors it was handed to, finished.
+#[derive(Debug, Clone)]
+pub struct WaitOutcome {
+    /// When the last of them was seen exiting, before any trailing successor scan.
+    pub exited_at: Instant,
+    /// The executable a launcher handed the session to, when it has a different name from the
+    /// one tracking began with: the game itself, which a mapping should be pinned to.
+    pub handed_off_to: Option<std::path::PathBuf>,
+}
+
+impl WaitOutcome {
+    /// The handed-off executable's file name, if there was a handoff.
+    pub fn handed_off_name(&self) -> Option<String> {
+        self.handed_off_to
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+    }
+}
+
+/// Blocks until the given PID *and any successor process* have exited; returns the moment the
+/// last of them was seen exiting. See `wait_following_handoffs`.
 pub fn wait_for_exit_with_relaunch_grace(initial_pid: Pid, process_name: &str) -> Instant {
+    wait_following_handoffs(initial_pid, process_name).exited_at
+}
+
+/// Blocks until the given PID and any successor have exited: a same-named relaunch (UAC
+/// elevation, anti-cheat, self-restart; see `UAC_PROMPT_WAIT_CAP`) or a launcher's handoff to a
+/// differently-named exe in its own install.
+pub fn wait_following_handoffs(initial_pid: Pid, process_name: &str) -> WaitOutcome {
     const DISCOVER_TIMEOUT: Duration = Duration::from_secs(5);
     let mut system = System::new_all();
     let mut pid = initial_pid;
@@ -935,6 +991,13 @@ pub fn wait_for_exit_with_relaunch_grace(initial_pid: Pid, process_name: &str) -
     // would attach whatever unrelated script happens to be running and keep billing the session.
     // Such a tracked process lives exactly as long as the game, so it needs no successor.
     let adopt_successors = !crate::config::is_shared_host_name(process_name);
+    let handoff_root = expected_exe
+        .as_deref()
+        .and_then(|exe| handoff_root(exe, process_name))
+        .map(Path::to_path_buf);
+    // The process being waited on right now; differs from the original after a launcher handoff.
+    let mut current_name = process_name.to_string();
+    let mut current_exe = expected_exe.clone();
     if expected_exe.is_none() {
         log::debug!(
             "[LilyPad] {process_name} (pid {initial_pid:?}) has no readable executable path; \
@@ -954,7 +1017,7 @@ pub fn wait_for_exit_with_relaunch_grace(initial_pid: Pid, process_name: &str) -
         // perfectly ordinary games: a process object stays enumerable through teardown, so a
         // correct wait looks untrustworthy for a moment at exit. Polling is now entered only
         // when Windows actually refuses a handle, and the refusal is reported with its cause.
-        match wait_for_process_exit(&mut system, pid, process_name, expected_exe.as_deref(), started_at_secs, DISCOVER_TIMEOUT) {
+        match wait_for_process_exit(&mut system, pid, &current_name, current_exe.as_deref(), started_at_secs, DISCOVER_TIMEOUT) {
             WaitMechanism::Handle => log::debug!(
                 "[LilyPad] {process_name} (pid {pid:?}) exit observed by handle wait"
             ),
@@ -985,11 +1048,28 @@ pub fn wait_for_exit_with_relaunch_grace(initial_pid: Pid, process_name: &str) -
                 break None;
             }
             system.refresh_processes(ProcessesToUpdate::All);
-            let found = system.processes().iter().find_map(|(p2, proc)| {
-                if *p2 == pid || proc.thread_kind().is_some() {
-                    return None;
-                }
-                process_matches_identity(proc, process_name, expected_exe.as_deref()).then_some(*p2)
+            let candidates = || {
+                system
+                    .processes()
+                    .iter()
+                    .filter(|(p2, proc)| **p2 != pid && proc.thread_kind().is_none())
+            };
+            let same_named = candidates().find_map(|(p2, proc)| {
+                (process_matches_identity(proc, process_name, expected_exe.as_deref())
+                    || process_matches_identity(proc, &current_name, current_exe.as_deref()))
+                .then_some(*p2)
+            });
+            // A launcher handing off to a differently-named game exe in its own folder
+            // (Borderlands 2: Launcher.exe -> Borderlands2.exe). Only a child of the exited
+            // process, or anything after a short-lived stub, so a long session's end is not
+            // extended by an unrelated tool from the same install.
+            let found = same_named.or_else(|| {
+                let root = handoff_root.as_deref()?;
+                candidates().find_map(|(p2, proc)| {
+                    let spawned_by_exited = proc.parent() == Some(pid);
+                    ((spawned_by_exited || segment_was_short) && is_handoff_target(proc.exe()?, root))
+                        .then_some(*p2)
+                })
             });
             if found.is_some() {
                 break found;
@@ -1002,33 +1082,46 @@ pub fn wait_for_exit_with_relaunch_grace(initial_pid: Pid, process_name: &str) -
         let prompt_seen = scan.prompt_seen;
         match successor {
             Some(next) => {
-                let cause = if prompt_seen {
-                    "UAC elevation"
+                let next_exe = system.process(next).and_then(|p| p.exe().map(Path::to_path_buf));
+                let next_name = next_exe
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| current_name.clone());
+                let cause = if !next_name.eq_ignore_ascii_case(&current_name) {
+                    format!("launcher handoff to {next_name}")
+                } else if prompt_seen {
+                    "UAC elevation".to_string()
                 } else if segment_was_short {
-                    "launcher/anti-cheat handoff"
+                    "launcher/anti-cheat handoff".to_string()
                 } else {
-                    "self-restart"
+                    "self-restart".to_string()
                 };
                 log::info!(
                     "[LilyPad] {} (pid {:?}) exited after {:?} but relaunched as pid {:?} ({cause}) -- session continues",
-                    process_name, pid, segment, next
+                    current_name, pid, segment, next
                 );
                 pid = next;
                 started_at_secs = system.process(next).map(|p| p.start_time());
+                current_name = next_name;
+                current_exe = next_exe.or(current_exe);
             }
             None => {
                 if prompt_seen {
                     log::info!(
                         "[LilyPad] {} (pid {:?}) exited; a UAC prompt came and went with no same-named relaunch -- ending session",
-                        process_name, pid
+                        current_name, pid
                     );
                 } else if segment_was_short {
                     log::info!(
                         "[LilyPad] {} (pid {:?}) exited after {:?}; no relaunch within {:?} -- ending session",
-                        process_name, pid, segment, HANDOFF_SCAN
+                        current_name, pid, segment, HANDOFF_SCAN
                     );
                 }
-                return exited_at;
+                let handed_off_to = current_exe
+                    .filter(|_| !current_name.eq_ignore_ascii_case(process_name));
+                return WaitOutcome { exited_at, handed_off_to };
             }
         }
     }
@@ -1121,14 +1214,18 @@ fn run_wait_thread(
     process_name: String,
     mapping: ProcessMapping,
     started_at: Instant,
-    sender: mpsc::Sender<(String, ProcessMapping, f64)>,
+    sender: mpsc::Sender<EndedSession>,
 ) {
     std::thread::spawn(move || {
-        let exited_at = wait_for_exit_with_relaunch_grace(pid, &process_name);
-        let duration_secs = exited_at.saturating_duration_since(started_at).as_secs_f64();
-        let _ = sender.send((process_name, mapping, duration_secs));
+        let outcome = wait_following_handoffs(pid, &process_name);
+        let duration_secs = outcome.exited_at.saturating_duration_since(started_at).as_secs_f64();
+        let _ = sender.send((process_name, mapping, duration_secs, outcome.handed_off_to));
     });
 }
+
+/// A mapped session's end, as its waiter reports it: process name, mapping, seconds played, and
+/// the exe a launcher handed off to, if any.
+type EndedSession = (String, ProcessMapping, f64, Option<std::path::PathBuf>);
 
 
 /// Run the monitor: scan running processes every `poll_interval_secs` and start a session for
@@ -1176,6 +1273,9 @@ fn run_wait_thread(
 /// `on_dead_mapping(mapping)` fires when a running game's mapping points at an entry deleted
 /// from FrogLog (see `mapping_is_dead`); the caller must remove it from `config` before
 /// returning, and the game is then detected as unmapped.
+/// `on_mapping_handed_off(mapping, exe_path)` fires, before `on_session_ended`, when a mapped
+/// launcher handed its session to a differently-named game exe; the caller should repoint the
+/// mapping at it (`config::repoint_mapping`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_poll_loop(
     config: Arc<RwLock<ProcessMapConfig>>,
@@ -1192,8 +1292,9 @@ pub fn run_poll_loop(
     on_unmapped_session_ended: impl Fn(String, String, String, f64, Option<ResolvedLibraryGame>) + Send + Sync + 'static,
     on_already_owned_game_needs_link: impl Fn(ProcessMapping) + Send + Sync + 'static,
     on_dead_mapping: impl Fn(ProcessMapping) + Send + Sync + 'static,
+    on_mapping_handed_off: impl Fn(ProcessMapping, std::path::PathBuf) + Send + 'static,
 ) {
-    let (tx, rx) = mpsc::channel::<(String, ProcessMapping, f64)>();
+    let (tx, rx) = mpsc::channel::<EndedSession>();
 
     // Tracks when the last session ended per process name, to suppress phantom re-launches.
     let last_ended: Arc<RwLock<Option<(String, Instant)>>> =
@@ -1506,7 +1607,10 @@ pub fn run_poll_loop(
     let shutdown = Arc::clone(&shutdown);
     std::thread::spawn(move || loop {
         match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok((process_name, mapping, duration_secs)) => {
+            Ok((process_name, mapping, duration_secs, handed_off_to)) => {
+                if let Some(exe_path) = handed_off_to {
+                    on_mapping_handed_off(mapping.clone(), exe_path);
+                }
                 // Record end time before clearing session so the cooldown window starts immediately.
                 *last_ended.write().unwrap() = Some((process_name.clone(), Instant::now()));
                 // Only this waiter's own session. A force-stopped game's waiter reports long after
@@ -1552,7 +1656,7 @@ mod tests {
             &Arc::new(RwLock::new(HashMap::new())),
             &Arc::new(RwLock::new(HashMap::new())),
             &(Arc::new(|| true) as Arc<dyn Fn() -> bool + Send + Sync>),
-            &(Arc::new(|_| panic!("owned game must not start an unmapped session")) as Arc<dyn Fn(UnmappedSessionStart) + Send + Sync>),
+            &(Arc::new(|_| -> () { panic!("owned game must not start an unmapped session") }) as Arc<dyn Fn(UnmappedSessionStart) + Send + Sync>),
             &(Arc::new(|_, _, _, _, _| {}) as Arc<dyn Fn(String, String, String, f64, Option<ResolvedLibraryGame>) + Send + Sync>),
             &callback,
         );
@@ -1586,9 +1690,9 @@ mod tests {
             &Arc::new(RwLock::new(HashMap::new())),
             &Arc::new(RwLock::new(HashMap::new())),
             &(Arc::new(|| true) as Arc<dyn Fn() -> bool + Send + Sync>),
-            &(Arc::new(|_| panic!("a mapped game must not start an unmapped session")) as Arc<dyn Fn(UnmappedSessionStart) + Send + Sync>),
+            &(Arc::new(|_| -> () { panic!("a mapped game must not start an unmapped session") }) as Arc<dyn Fn(UnmappedSessionStart) + Send + Sync>),
             &(Arc::new(|_, _, _, _, _| {}) as Arc<dyn Fn(String, String, String, f64, Option<ResolvedLibraryGame>) + Send + Sync>),
-            &(Arc::new(|_| panic!("a mapped game must not be auto-linked")) as Arc<dyn Fn(ProcessMapping) + Send + Sync>),
+            &(Arc::new(|_| -> () { panic!("a mapped game must not be auto-linked") }) as Arc<dyn Fn(ProcessMapping) + Send + Sync>),
         );
         assert!(result.is_none());
     }
@@ -1760,6 +1864,43 @@ mod tests {
         assert!(paths_equal(ours, Path::new(r"D:\Games\Celeste\game.exe")));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_launcher_may_hand_off_to_a_differently_named_exe_in_its_own_install() {
+        let launcher = Path::new(r"D:\Steam Games\steamapps\common\Borderlands 2\Binaries\Win32\Launcher.exe");
+        let root = handoff_root(launcher, "launcher.exe").expect("a game exe has a handoff root");
+        assert!(is_handoff_target(
+            Path::new(r"D:\STEAM GAMES\steamapps\common\Borderlands 2\Binaries\Win32\Borderlands2.exe"),
+            root
+        ));
+        // Unreal layout: root stub hands off to the shipping exe in a subfolder.
+        let stub = Path::new(r"D:\Games\Foo\Foo.exe");
+        assert!(is_handoff_target(
+            Path::new(r"D:\Games\Foo\Foo\Binaries\Win64\Foo-Win64-Shipping.exe"),
+            handoff_root(stub, "Foo.exe").unwrap()
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_handoff_never_reaches_another_install_a_helper_or_a_runtime_host() {
+        let launcher = Path::new(r"D:\Steam Games\steamapps\common\Borderlands 2\Binaries\Win32\Launcher.exe");
+        let root = handoff_root(launcher, "Launcher.exe").unwrap();
+        assert!(!is_handoff_target(Path::new(r"D:\Steam Games\steamapps\common\Hela\Hela.exe"), root));
+        assert!(!is_handoff_target(
+            Path::new(r"D:\Steam Games\steamapps\common\Borderlands 2\Binaries\Win32Extra\game.exe"),
+            root
+        ));
+        assert!(!is_handoff_target(
+            Path::new(r"D:\Steam Games\steamapps\common\Borderlands 2\Binaries\Win32\CrashReporter.exe"),
+            root
+        ));
+        // A tracked Wine host is not the game, so it has no install to hand off within.
+        assert!(handoff_root(Path::new(r"C:\Proton\files\bin\wine64-preloader"), "Launcher.exe").is_none());
+        // An exe at a drive root would make the whole drive one install.
+        assert!(handoff_root(Path::new(r"D:\game.exe"), "game.exe").is_none());
+    }
+
     fn active(process_name: &str) -> ActiveSession {
         ActiveSession::new(
             process_name.into(),
@@ -1807,6 +1948,9 @@ mod tests {
         // For Honor mapped this instead of the real game exe -- see the comment above the list.
         assert!(is_known_helper_process("eos.exe"));
         assert!(is_known_helper_process("EOS.exe"));
+        // Borderlands 2's first run recorded this as a 37-second session of the game.
+        assert!(is_known_helper_process("vcredist_2005_x86.exe"));
+        assert!(is_known_helper_process("dotNetFx40_Client_x86_x64.exe"));
         assert!(is_known_helper_process("EOSBootstrapper.exe"));
     }
 
