@@ -37,6 +37,8 @@ fn is_known_helper_process(exe_name: &str) -> bool {
         "crashreporter.exe",
         "easyanticheat.exe",
         "easyanticheat_launcher.exe",
+        // EAC's launcher stub, shipped under this one name by many games.
+        "start_protected_game.exe",
         "easyanticheat_eos_setup.exe",
         "battleye.exe",
         "beservice.exe",
@@ -1952,6 +1954,7 @@ mod tests {
         assert!(is_known_helper_process("vcredist_2005_x86.exe"));
         assert!(is_known_helper_process("dotNetFx40_Client_x86_x64.exe"));
         assert!(is_known_helper_process("EOSBootstrapper.exe"));
+        assert!(is_known_helper_process("start_protected_game.exe"));
     }
 
     fn sample_game(id: i32, title: &str, appid: i64, session_tracking: bool) -> crate::api::Game {

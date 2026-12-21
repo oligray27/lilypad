@@ -318,6 +318,11 @@ pub fn find_installed_game_by_executable<'a>(
     Some(first)
 }
 
+/// Every installed game whose folder holds a file called `executable`.
+pub fn installed_games_holding<'a>(executable: &str, games: &'a [InstalledGame]) -> Vec<&'a InstalledGame> {
+    games.iter().filter(|g| dir_contains_file(&g.install_dir, executable, EXECUTABLE_SEARCH_DEPTH)).collect()
+}
+
 /// Whether `dir`, or a directory up to `depth` levels below it, holds a file called `name`
 /// (any case). Symlinked directories are not followed, so a link loop cannot trap it.
 fn dir_contains_file(dir: &Path, name: &str, depth: usize) -> bool {

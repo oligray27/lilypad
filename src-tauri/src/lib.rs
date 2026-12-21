@@ -1732,13 +1732,17 @@ fn lan_account(auth: &AuthConfig) -> (Option<String>, std::path::PathBuf) {
 }
 
 /// Where a mapped executable is on this PC, if that can be worked out without it running: inside the one installed Steam game whose
-/// folder holds it, or inside a folder LilyPad was told to watch for non-Steam games. Nothing is guessed when two games hold it.
+/// folder holds it, or inside a folder LilyPad was told to watch for non-Steam games. Nothing is guessed when two games hold it,
+/// and the watched folders are only searched for a file no installed game holds.
 fn locate_exe(process: &str, installed: &[steam::InstalledGame], watched: &[String]) -> Option<String> {
     use lilypad_core::lan::launch::find_file;
-    if let Some(game) = steam::find_installed_game_by_executable(process, None, installed) {
-        if let Some(path) = find_file(&game.install_dir, process, 8) {
-            return Some(path.display().to_string());
+    let holders = steam::installed_games_holding(process, installed);
+    if let Some(first) = holders.first() {
+        if holders.iter().any(|g| g.appid != first.appid) {
+            log::info!("[LilyPad] {process} is in more than one installed game; not guessing which");
+            return None;
         }
+        return find_file(&first.install_dir, process, 8).map(|p| p.display().to_string());
     }
     watched.iter().find_map(|root| find_file(std::path::Path::new(root), process, 4)).map(|p| p.display().to_string())
 }
