@@ -11,6 +11,10 @@
 ; The installer runs per user (installMode defaults to currentUser), so $LOCALAPPDATA is the
 ; user's own folder.
 !macro NSIS_HOOK_POSTINSTALL
+  ; The publisher shown in Windows' Installed apps. MANUFACTURER itself has to stay "co" (Tauri's
+  ; default from the identifier): upgrades find the existing install under Software\co\LilyPad.
+  WriteRegStr SHCTX "${UNINSTKEY}" "Publisher" "FrogLog"
+
   ; $R8/$R9 are borrowed inside Tauri's own install section, so they're saved and restored.
   Push $R9
   Push $R8

@@ -3,6 +3,7 @@
   "version": "0.6.12",
   "description": "Froglog game time tracker - system tray app",
   "private": true,
+  "license": "GPL-3.0-only",
   "scripts": {
     "tauri": "tauri",
     "copy-frontend": "node scripts/copy-frontend.js",

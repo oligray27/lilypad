@@ -121,3 +121,7 @@ Icons live in `src-tauri/icons/`, and both builds use them. To regenerate every 
 ```bash
 npm run tauri icon path/to/icon.png
 ```
+
+## Licence
+
+Copyright (C) 2026 Oli Gray. LilyPad is free software under the [GNU General Public License v3.0](LICENSE).

@@ -4,7 +4,7 @@ version = "0.6.12"
 description = "Headless LilyPad tracking engine for Steam Gaming Mode, driven by the Decky plugin over stdin/stdout"
 edition = "2021"
 rust-version = "1.89"
-license = "Proprietary"
+license = "GPL-3.0-only"
 
 [[bin]]
 name = "lilypad-engine"

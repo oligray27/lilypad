@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Assembles the LilyPad Decky plugin zip: target/decky/LilyPad-<version>.zip, containing
-# LilyPad/{plugin.json,package.json,main.py,README.md,dist/{index.js,assets/},bin/lilypad-engine}.
+# LilyPad/{plugin.json,package.json,main.py,README.md,LICENSE,dist/{index.js,assets/},bin/lilypad-engine}.
 #
 # Usage: bash decky/build-plugin.sh [path/to/lilypad-engine]
 #
@@ -26,7 +26,7 @@ OUT="$ROOT/target/decky"
 STAGE="$OUT/LilyPad"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/bin"
-cp "$DECKY/plugin.json" "$DECKY/package.json" "$DECKY/main.py" "$DECKY/README.md" "$STAGE/"
+cp "$DECKY/plugin.json" "$DECKY/package.json" "$DECKY/main.py" "$DECKY/README.md" "$ROOT/LICENSE" "$STAGE/"
 # index.js plus dist/assets (the icon), which Decky serves at /plugins/LilyPad/assets/.
 cp -r "$DECKY/dist" "$STAGE/dist"
 rm -f "$STAGE"/dist/*.map

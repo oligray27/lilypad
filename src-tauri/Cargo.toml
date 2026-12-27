@@ -4,6 +4,7 @@ version = "0.6.12"
 description = "Froglog game time tracker - system tray app"
 edition = "2021"
 rust-version = "1.70"
+license = "GPL-3.0-only"
 
 [lib]
 name = "lilypad_lib"

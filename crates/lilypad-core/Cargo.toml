@@ -5,6 +5,7 @@ description = "Shared Froglog API client, config, and process-monitor logic for 
 edition = "2021"
 # 1.89: std::fs::File::lock/try_lock, used for the single-tracker lock (engine::lock).
 rust-version = "1.89"
+license = "GPL-3.0-only"
 
 [dependencies]
 log = "0.4"

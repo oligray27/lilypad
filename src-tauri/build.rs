@@ -33,5 +33,11 @@ fn ensure_default_icon() {}
 
 fn main() {
     ensure_default_icon();
+    // The exe's CompanyName. Not set as bundle.publisher in tauri.conf.json: the installer keys the
+    // previous install's location on that name (Software\co\LilyPad), so changing it there would
+    // break upgrades. The Installed apps entry gets the same name in windows/installer-hooks.nsh.
+    if std::env::var_os("TAURI_CONFIG").is_none() {
+        std::env::set_var("TAURI_CONFIG", r#"{"bundle":{"publisher":"FrogLog"}}"#);
+    }
     tauri_build::build()
 }
